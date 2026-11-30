@@ -21,8 +21,11 @@
    ===================================================================== */
 const CONFIG = {
 
-  center: [-75.1635, 39.9515],   // [longitude, latitude]
-  zoom: 15,
+  center: [-75.1635, 39.9515],   // [longitude, latitude] used until the restaurants load
+  zoom: 14.5,                    // decimals are fine, e.g. 14.5 is between 14 and 15
+  // On load, zoom so every restaurant fits on the map. false = use center/zoom above.
+  fitToRestaurants: true,
+  fitPadding: 1.1,               // 1 = tight around the restaurants; larger zooms out a little more
 
   // ---- Where the data comes from ----
   portalUrl: "https://ccdphila.maps.arcgis.com",
@@ -212,8 +215,9 @@ require([
   "esri/config",
   "esri/WebMap",
   "esri/views/MapView",
-  "esri/symbols/support/symbolUtils"
-], function (esriConfig, WebMap, MapView, symbolUtils) {
+  "esri/symbols/support/symbolUtils",
+  "esri/geometry/Extent"
+], function (esriConfig, WebMap, MapView, symbolUtils, Extent) {
 
   // Public page: never show a Portal sign-in window.
   esriConfig.request.useIdentity = false;
@@ -271,6 +275,7 @@ require([
   let rFields = { website: "", phone: "", image: "" };
   let rHighlight = null, pHighlight = null;
   let selectedId = null, markedLot = null;
+  let homeViewpoint = null;            // the starting view, used by Clear and when a card closes
 
   /* ---------- map ---------- */
   const webMap = new WebMap({ portalItem: { id: CONFIG.webMapId, portal: { url: CONFIG.portalUrl } } });
@@ -280,7 +285,7 @@ require([
     map: webMap,
     center: CONFIG.center,
     zoom: CONFIG.zoom,
-    constraints: { minZoom: 11 },
+    constraints: { minZoom: 11, snapToZoom: false },  // allow in-between zoom levels
     popupEnabled: false,
     highlightOptions: { color: "#000000", haloColor: "#000000", haloOpacity: 1, fillOpacity: 0 }
   });
@@ -447,7 +452,7 @@ require([
     if (selectedId != null) select(null);
     apply();
     els.panel.scrollTop = 0;
-    view.goTo({ center: CONFIG.center, zoom: CONFIG.zoom }, moveOpts()).catch(() => {});
+    goHome();
     els.search.focus({ preventScroll: true });
   }
 
@@ -581,10 +586,14 @@ require([
     }
   }
 
+  function goHome() {
+    view.goTo(homeViewpoint || { center: CONFIG.center, zoom: CONFIG.zoom }, moveOpts()).catch(() => {});
+  }
+
   function deselect() {
     if (selectedId == null) return;
     select(null);
-    view.goTo({ center: CONFIG.center, zoom: CONFIG.zoom }, moveOpts()).catch(() => {});
+    goHome();
   }
 
   /* ---------- events ---------- */
@@ -701,6 +710,17 @@ require([
       if (pLayer) await Promise.all(lots.map(async (l) => { l.swatch = await swatchFor(pLayer, l.graphic); }));
 
       apply();
+
+      // Fit every restaurant on the map and remember that view as "home".
+      if (CONFIG.fitToRestaurants && records.length) {
+        const xs = records.map((r) => r.geometry.x), ys = records.map((r) => r.geometry.y);
+        const ext = new Extent({
+          xmin: Math.min(...xs), ymin: Math.min(...ys), xmax: Math.max(...xs), ymax: Math.max(...ys),
+          spatialReference: view.spatialReference
+        }).expand(CONFIG.fitPadding || 1.1);
+        await view.goTo(ext, { animate: false }).catch(() => {});
+      }
+      homeViewpoint = view.viewpoint.clone();
     } catch (err) {
       console.error(err);
       console.warn("Restaurants failed to load. Check CONFIG.webMapId, the layer titles " +
