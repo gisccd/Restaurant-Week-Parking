@@ -186,6 +186,14 @@ const CONFIG = {
   .lot .p-link a { color: var(--teal-ink); font-weight: 600; }
   .none { margin: 0; font-size: 0.9rem; color: var(--muted); }
 
+  /* Parking popup on the map */
+  .lot-pop { display: grid; gap: 4px; font-family: "Public Sans", system-ui, sans-serif; font-size: 0.9rem; color: var(--ink); }
+  .lot-pop .pop-addr { margin: 0; color: var(--muted); }
+  .lot-pop .pop-links { display: grid; gap: 4px; margin-top: 6px; }
+  .lot-pop a { color: var(--teal-ink); font-weight: 600; }
+  .lot-pop .pop-note { font-weight: 600; }
+  .lot-pop .pop-promo { margin: 0; font-size: 0.85rem; font-weight: 600; }
+
   .empty { padding: 28px 20px; color: var(--muted); background: #fff; border-radius: 8px; }
   .empty p { margin: 0 0 8px; }
 
@@ -279,6 +287,7 @@ require([
   let records = [], filtered = [], byId = new Map();
   let rLayer = null, rView = null, pLayer = null, pView = null;
   let lots = [];                       // all parking facilities
+  let lotsByOid = new Map();           // parking facility lookup for map clicks
   let pFields = { name: "", address: "", link: "", operator: "", voucherLink: "" };
   let rFields = { website: "", phone: "", image: "" };
   let rHighlight = null, pHighlight = null;
@@ -294,7 +303,12 @@ require([
     center: CONFIG.center,
     zoom: CONFIG.zoom,
     constraints: { minZoom: 11, snapToZoom: false },  // allow in-between zoom levels
-    popupEnabled: false,
+    popupEnabled: false,                              // popups are opened by this page, not the web map
+    popup: {
+      dockEnabled: false,
+      dockOptions: { buttonEnabled: false },
+      visibleElements: { collapseButton: false, actionBar: false }
+    },
     highlightOptions: { color: "#000000", haloColor: "#000000", haloOpacity: 1, fillOpacity: 0 }
   });
 
@@ -469,6 +483,7 @@ require([
   function resetFilters() {
     state.q = "";
     els.search.value = "";
+    closeLotPopup();
     if (selectedId != null) select(null);
     apply();
     els.panel.scrollTop = 0;
@@ -543,6 +558,35 @@ require([
     els.list.innerHTML = filtered.map((r) => `<li>${cardHtml(r)}</li>`).join("");
   }
 
+  /* ---------- parking popup ---------- */
+  // Builds the popup for one parking facility: name (title), address,
+  // reservation link (or voucher), promo note and directions.
+  function lotPopupContent(l) {
+    const el = document.createElement("div");
+    el.className = "lot-pop";
+    const links = [];
+    if (l.link) links.push(`<a href="${esc(l.link)}" target="_blank" rel="noopener">${esc(l.text)}</a>`);
+    else if (l.rule) links.push(`<span class="pop-note">${esc(l.text)}</span>`);
+    if (l.note) links.push(`<p class="pop-promo">${esc(l.note)}</p>`);
+    links.push(`<a href="${esc(directionsUrl(l))}" target="_blank" rel="noopener">${esc(PC.directionsText)}</a>`);
+    el.innerHTML = `
+      ${l.address ? `<p class="pop-addr">${esc(l.address)}</p>` : ""}
+      <div class="pop-links">${links.join("")}</div>`;
+    return el;
+  }
+
+  function openLotPopup(l) {
+    view.openPopup({
+      title: l.name || l.address || "Parking facility",
+      content: lotPopupContent(l),
+      location: l.geometry
+    });
+  }
+
+  function closeLotPopup() {
+    if (view.popup && view.popup.visible) view.closePopup();
+  }
+
   /* ---------- selection ---------- */
   const moveOpts = () => ({ animate: !reduceMotion, duration: 600 });
 
@@ -558,6 +602,9 @@ require([
   }
 
   function select(id, { scroll = false } = {}) {
+    // A new restaurant (or none) closes any open parking popup.
+    if (id !== selectedId) closeLotPopup();
+
     // Close the previous card
     if (selectedId != null && selectedId !== id) {
       const prev = cardEl(selectedId);
@@ -641,21 +688,35 @@ require([
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || selectedId == null) return;
+    if (e.key !== "Escape") return;
+    // Escape closes the parking popup first, then the open restaurant.
+    if (view.popup && view.popup.visible) { closeLotPopup(); return; }
+    if (selectedId == null) return;
     const id = selectedId;
     deselect();
     const c = cardEl(id);
     if (c) c.querySelector(".more").focus({ preventScroll: true });
   });
 
-  // Clicking a restaurant on the map opens it in the list. Clicking one of the
-  // highlighted parking facilities points it out in the open card.
+  // Clicking a restaurant on the map opens it in the list. Clicking any
+  // parking facility opens its popup (and outlines it in the open card).
   view.on("click", async (e) => {
     const include = [rLayer, pLayer].filter(Boolean);
     if (!include.length) return;
     const res = await view.hitTest(e, { include });
     const rHit = res.results.find((h) => h.graphic && h.graphic.layer === rLayer);
     const pHit = res.results.find((h) => h.graphic && h.graphic.layer === pLayer);
+
+    if (pHit) {
+      const oid = pHit.graphic.attributes[pLayer.objectIdField];
+      const lot = lotsByOid.get(oid);
+      if (lot) {
+        openLotPopup(lot);
+        const r = selectedId != null ? byId.get(selectedId) : null;
+        if (r && nearestLots(r).some((x) => x.lot.oid === oid)) markLot(r, oid);
+        return;
+      }
+    }
 
     if (rHit) {
       const id = String(rHit.graphic.attributes[rLayer.objectIdField]);
@@ -666,11 +727,9 @@ require([
       if (c) c.querySelector(".more").focus({ preventScroll: true });
       return;
     }
-    if (pHit && selectedId != null) {
-      const oid = pHit.graphic.attributes[pLayer.objectIdField];
-      const r = byId.get(selectedId);
-      if (r && nearestLots(r).some((x) => x.lot.oid === oid)) markLot(r, oid);
-    }
+
+    // Clicked empty map: close the popup.
+    closeLotPopup();
   });
 
   view.on("pointer-move", debounce(async (e) => {
@@ -723,6 +782,7 @@ require([
       records = rFeatures.map(toRecord);
       byId = new Map(records.map((r) => [r.id, r]));
       lots = pFeatures.map(toLot);
+      lotsByOid = new Map(lots.map((l) => [l.oid, l]));
       console.info(`Loaded ${records.length} restaurants and ${lots.length} parking facilities.`);
       console.table(lots.map((l) => ({ name: l.name, operator: l.operator,
         matched: l.rule ? l.rule.label : "none", link: l.link })));
