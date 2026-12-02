@@ -57,18 +57,24 @@ const CONFIG = {
       name:        "USER_Name",         // shown as the facility's heading
       address:     "USER_Address",      // shown under the heading
       link:        "USER_Coupon_Link",  // discounted parking reservation link
-      // Field holding the parking operator. Leave blank to use the first
-      // field with "operator" in its name.
-      operator:    "",
+      operator:    "USER_Company",      // field holding the parking operator
       // Field holding the link to the PPA voucher image. Leave blank to use
       // the same field as "link" above.
       voucherLink: ""
     },
     reserveText: "Reserve your spot here",
     directionsText: "Directions",      // Google Maps driving directions to the facility
-    voucherText: "Show voucher upon entry for discounted parking",
-    // An operator value matching this is treated as PPA.
-    ppaMatch: /\bppa\b|philadelphia parking authority/i,
+    // Text for specific operators. The first rule that matches the operator wins.
+    //   text:    the words on the link
+    //   note:    an extra line shown under the links
+    //   voucher: true uses the voucherLink field (falls back to link)
+    operators: [
+      { label: "PPA", match: /\bppa\b|philadelphia parking authority/i,
+        text: "Present this image to operator", voucher: true },
+      { label: "Bex by Brandywine", match: /bex/i,
+        text: "Reserve your spot",
+        note: "Use promo code RWWIN27 for discounted parking" }
+    ],
     count: 1,
     walkingSpeedMph: 3
   },
@@ -100,7 +106,8 @@ const CONFIG = {
     color: var(--ink);
     background: var(--paper);
   }
-
+  .lot .p-link .p-note { font-weight: 600; }
+  .lot .p-promo { margin-top: 4px; font-size: 0.85rem; font-weight: 600; }
   .layout {
     display: grid; grid-template-columns: 350px 1fr; gap: 0;
     height: 100%; min-height: 0; padding: 12px;
@@ -256,6 +263,7 @@ require([
   }
   function walkText(m) {
     const min = Math.max(1, Math.round(m / (PC.walkingSpeedMph * 1609.344 / 60)));
+    return `${min} min walk`;
   }
 
   // Picks a field whose name contains one of the hints, when none is configured.
@@ -411,14 +419,26 @@ require([
 
   function toLot(g) {
     const a = g.attributes;
-    const isPPA = PC.ppaMatch.test(str(get(a, pFields.operator)));
-    const link = websiteUrl(str(get(a, isPPA ? (pFields.voucherLink || pFields.link) : pFields.link)));
+    let opText = "";
+    if (pFields.operator) {
+      const raw = a[pFields.operator];
+      const dom = pLayer.getFieldDomain && pLayer.getFieldDomain(pFields.operator);
+      opText = str(dom && dom.type === "coded-value" ? (dom.getName(raw) || raw) : raw);
+    } else {
+      // No operator field: search every text value on the facility.
+      opText = Object.values(a).filter((v) => typeof v === "string").join(" | ");
+    }
+    const rule = (PC.operators || []).find((o) => o.match.test(opText)) || null;
+    const linkField = rule && rule.voucher ? (pFields.voucherLink || pFields.link) : pFields.link;
     return {
       oid: a[pLayer.objectIdField],
       graphic: g, geometry: g.geometry, attrs: a,
       name: str(get(a, pFields.name)),
       address: str(get(a, pFields.address)),
-      isPPA, link,
+      operator: opText, rule,
+      link: websiteUrl(str(get(a, linkField))),
+      text: rule ? rule.text : PC.reserveText,
+      note: (rule && rule.note) || "",
       swatch: ""
     };
   }
@@ -466,16 +486,18 @@ require([
     const l = x.lot;
     const name = l.name || l.address || "Parking facility";
     const sub = [l.name && l.address ? l.address : "", walkText(x.m)].filter(Boolean).join(", ");
-    const linkText = l.isPPA ? PC.voucherText : PC.reserveText;
     const links = [];
-    if (l.link) links.push(`<a href="${esc(l.link)}" target="_blank" rel="noopener">${esc(linkText)}</a>`);
+    if (l.link) links.push(`<a href="${esc(l.link)}" target="_blank" rel="noopener">${esc(l.text)}</a>`);
+    else if (l.rule) links.push(`<span class="p-note">${esc(l.text)}</span>`);
     links.push(`<a href="${esc(directionsUrl(l))}" target="_blank" rel="noopener">${esc(PC.directionsText)}</a>`);
     const link = `<div class="p-link">${links.join('<span class="sep" aria-hidden="true"></span>')}</div>`;
+    const promo = l.note ? `<span class="p-promo">${esc(l.note)}</span>` : "";
     return `<li>
       <div class="lot${l.oid === markedLot ? " here" : ""}" data-poid="${esc(l.oid)}">
         <span class="p-name">${swatchHtml(l.swatch)}<span>${esc(name)}</span></span>
         <span class="p-sub">${esc(sub)}</span>
         ${link}
+        ${promo}
       </div>
     </li>`;
   }
@@ -684,7 +706,8 @@ require([
         pFields.name = pickField(pLayer, PC.fields.name, ["name"]);
         pFields.address = pickField(pLayer, PC.fields.address, ["addr", "location", "street"]);
         pFields.link = pickField(pLayer, PC.fields.link, ["coupon", "link", "url"]);
-        pFields.operator = pickField(pLayer, PC.fields.operator, ["operator"]);
+        pFields.operator = PC.fields.operator || ((pLayer.fields || []).find((f) =>
+          ["operator", "company", "vendor", "provider", "brand"].some((h) => f.name.toLowerCase().includes(h))) || {}).name || "";
         pFields.voucherLink = PC.fields.voucherLink || "";
         console.info(`Parking fields: name "${pFields.name}", address "${pFields.address}", ` +
           `link "${pFields.link}", operator "${pFields.operator}", voucher link "${pFields.voucherLink || pFields.link}"`);
@@ -700,8 +723,9 @@ require([
       records = rFeatures.map(toRecord);
       byId = new Map(records.map((r) => [r.id, r]));
       lots = pFeatures.map(toLot);
-      console.info(`Loaded ${records.length} restaurants and ${lots.length} parking facilities ` +
-        `(${lots.filter((l) => l.isPPA).length} PPA).`);
+      console.info(`Loaded ${records.length} restaurants and ${lots.length} parking facilities.`);
+      console.table(lots.map((l) => ({ name: l.name, operator: l.operator,
+        matched: l.rule ? l.rule.label : "none", link: l.link })));
 
       rView = await view.whenLayerView(rLayer);
       if (pLayer) pView = await view.whenLayerView(pLayer);
